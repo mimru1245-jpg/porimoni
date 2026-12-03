@@ -7,11 +7,12 @@ import logging
 import os
 
 from dotenv import load_dotenv
-load_dotenv()  # Load variables from .env before importing user/group
+load_dotenv()
 
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.enums import ChatType
+from aiogram.exceptions import TelegramConflictError
 from aiogram.filters import CommandStart
 from aiogram.types import (
     BotCommand,
@@ -26,9 +27,13 @@ import user
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 CRON_SECRET = os.getenv("CRON_SECRET", "mysecretcron123")
 WEB_HOST = os.getenv("WEB_HOST", "0.0.0.0")
-WEB_PORT = int(os.getenv("WEB_PORT", "8080"))
+# Render injects PORT automatically; fallback to WEB_PORT or 8080
+WEB_PORT = int(os.getenv("PORT", os.getenv("WEB_PORT", "8080")))
 
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
 router = Router()
 
 
@@ -71,7 +76,7 @@ async def route_group_verify_tasks(callback: CallbackQuery, bot: Bot):
 
 
 # ==========================================
-# HTTP CRON & HEALTH ROUTES
+# HTTP CRON & HEALTH ROUTES (FOR RENDER)
 # ==========================================
 
 async def route_health(request: web.Request) -> web.Response:
@@ -89,12 +94,34 @@ async def route_cron_delete_videos(request: web.Request) -> web.Response:
 
 
 # ==========================================
+# POLLING RUNNER WITH RENDER DEPLOY GRACE
+# ==========================================
+
+async def start_polling_with_retry(dp: Dispatcher, bot: Bot):
+    """Handles brief TelegramConflictError overlaps when Render spins up a new deploy."""
+    await asyncio.sleep(2)
+    while True:
+        try:
+            await bot.delete_webhook(drop_pending_updates=True)
+            await dp.start_polling(bot, handle_signals=False)
+            break
+        except TelegramConflictError:
+            logging.warning("Another bot instance is shutting down on Render. Retrying polling in 3s...")
+            await asyncio.sleep(3)
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            logging.error(f"Unexpected polling error: {e}. Retrying in 5s...")
+            await asyncio.sleep(5)
+
+
+# ==========================================
 # STARTUP
 # ==========================================
 
 async def main():
     if not BOT_TOKEN:
-        raise ValueError("BOT_TOKEN is missing in .env file!")
+        raise ValueError("BOT_TOKEN is missing! Add it to Render Environment Variables or .env.")
 
     await user.init_db()
     await user.reset_all_users_daily()
@@ -125,8 +152,7 @@ async def main():
             scope=BotCommandScopeAllGroupChats(),
         )
 
-    asyncio.create_task(user.midnight_reset_loop())
-
+    # Start HTTP server immediately so Render health check passes right away
     web_app = web.Application()
     web_app["bot"] = bot
     web_app.router.add_get("/", route_health)
@@ -136,15 +162,21 @@ async def main():
     await runner.setup()
     site = web.TCPSite(runner, WEB_HOST, WEB_PORT)
     await site.start()
-    logging.info(f"Cron server listening on http://{WEB_HOST}:{WEB_PORT}/cron/delete-videos?key={CRON_SECRET}")
+    logging.info(f"HTTP & Cron server bound to http://{WEB_HOST}:{WEB_PORT}/cron/delete-videos")
 
-    await bot.delete_webhook(drop_pending_updates=True)
+    reset_task = asyncio.create_task(user.midnight_reset_loop())
+
     try:
-        await dp.start_polling(bot)
+        await start_polling_with_retry(dp, bot)
     finally:
+        reset_task.cancel()
         await runner.cleanup()
+        await bot.session.close()
         await user.mongo_client.close()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass
