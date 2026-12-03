@@ -362,9 +362,8 @@ async def log_sent_video_for_deletion(
 
 
 async def get_active_tasks() -> list[dict]:
-    cursor = tasks_col.find({"enabled": 1}).sort("order", 1)
+    cursor = tasks_col.find({"enabled": {"$in": [1, "1", True]}}).sort("order", 1)
     return await cursor.to_list(length=None)
-
 
 async def get_pending_tasks_for_user(user_id: int) -> list[dict]:
     user = await get_user(user_id)
