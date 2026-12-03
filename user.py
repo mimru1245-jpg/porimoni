@@ -70,16 +70,19 @@ async def log_user_action(
     full_name: str = "",
 ):
     """Records user actions in MongoDB for the standalone Flask Admin Panel."""
-    await logs_col.insert_one({
-        "user_id": user_id,
-        "username": username,
-        "full_name": full_name,
-        "chat_type": chat_type,
-        "action": action,
-        "details": details,
-        "created_at": datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S"),
-        "ts": int(datetime.now(TZ).timestamp()),
-    })
+    try:
+        await logs_col.insert_one({
+            "user_id": user_id,
+            "username": username,
+            "full_name": full_name,
+            "chat_type": chat_type,
+            "action": action,
+            "details": details,
+            "created_at": datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S"),
+            "ts": int(datetime.now(TZ).timestamp()),
+        })
+    except Exception as e:
+        logging.warning(f"Failed to write activity log: {e}")
 
 
 # ==========================================
@@ -87,6 +90,13 @@ async def log_user_action(
 # ==========================================
 
 async def init_db():
+    # Drop legacy unique index 'id_1' if present from an earlier schema
+    try:
+        await users_col.drop_index("id_1")
+        logging.info("Dropped legacy 'id_1' index from users collection.")
+    except Exception:
+        pass
+
     await users_col.create_index(
         "user_id",
         unique=True,
@@ -95,7 +105,6 @@ async def init_db():
     await sent_videos_col.create_index("delete_after_ts")
     await logs_col.create_index([("ts", -1)])
 
-    # Ensure default settings document exists in MongoDB
     await get_bot_settings()
 
     if await videos_col.count_documents({}) == 0:
@@ -179,10 +188,11 @@ async def get_or_register_user(user_id: int, username: str | None = None, full_n
     cfg = await get_bot_settings()
     free_credits = cfg["daily_free_credits"]
 
-    existing = await users_col.find_one({"user_id": user_id})
+    existing = await users_col.find_one({"$or": [{"user_id": user_id}, {"id": user_id}]})
 
     if not existing:
         new_doc = {
+            "id": user_id,
             "user_id": user_id,
             "username": username or "",
             "full_name": full_name,
@@ -192,10 +202,17 @@ async def get_or_register_user(user_id: int, username: str | None = None, full_n
             "completed_tasks": [],
             "joined_at": datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S"),
         }
-        await users_col.insert_one(new_doc)
-        return new_doc, True
+        await users_col.update_one(
+            {"user_id": user_id},
+            {"$setOnInsert": new_doc},
+            upsert=True,
+        )
+        created = await users_col.find_one({"user_id": user_id}) or new_doc
+        return created, True
 
     updates = {
+        "id": user_id,
+        "user_id": user_id,
         "username": username or "",
         "full_name": full_name,
     }
@@ -205,7 +222,7 @@ async def get_or_register_user(user_id: int, username: str | None = None, full_n
         if existing.get("credits", 0) < free_credits:
             updates["credits"] = free_credits
 
-    await users_col.update_one({"user_id": user_id}, {"$set": updates})
+    await users_col.update_one({"_id": existing["_id"]}, {"$set": updates})
     existing.update(updates)
     return existing, False
 
@@ -250,14 +267,20 @@ async def reset_all_users_daily() -> int:
 
 async def midnight_reset_loop():
     while True:
-        now = datetime.now(TZ)
-        next_midnight = (now + timedelta(days=1)).replace(hour=0, minute=0, second=1, microsecond=0)
-        sleep_seconds = (next_midnight - now).total_seconds()
-        logging.info(f"Next 12:00 AM MongoDB credit & task reset in {int(sleep_seconds)}s.")
-        await asyncio.sleep(sleep_seconds)
+        try:
+            now = datetime.now(TZ)
+            next_midnight = (now + timedelta(days=1)).replace(hour=0, minute=0, second=1, microsecond=0)
+            sleep_seconds = (next_midnight - now).total_seconds()
+            logging.info(f"Next 12:00 AM MongoDB credit & task reset in {int(sleep_seconds)}s.")
+            await asyncio.sleep(sleep_seconds)
 
-        count = await reset_all_users_daily()
-        logging.info(f"12:00 AM Reset complete: reset credits & tasks for {count} user(s).")
+            count = await reset_all_users_daily()
+            logging.info(f"12:00 AM Reset complete: reset credits & tasks for {count} user(s).")
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            logging.error(f"Error in midnight_reset_loop: {e}")
+            await asyncio.sleep(60)
 
 
 # ==========================================
